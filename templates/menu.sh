@@ -11,7 +11,7 @@
 # Rows are answered by typing a number, never by a single key: a one-key reader
 # needs raw mode and spins on EOF when the terminal comes back raw.
 
-CM_MENU_VERSION="15"
+CM_MENU_VERSION="16"
 
 # Colours are empty when the output is not a terminal or NO_COLOR is set.
 _cm_colors() {
@@ -30,7 +30,7 @@ _cm_colors() {
 # would start the 200 MB payload (1.2 s in front of every prompt), so the
 # payload's own VERSION file is used and dpkg is the fallback.
 _cm_ver() {
-  local pre="${PREFIX:-/data/data/com.termux/files/usr}" v=""
+  local pre="${PREFIX:-/data/data/com.termux/files/usr}" v="" b="" d=""
   case "$1" in
     v1)
       v="$(cat "$pre/share/opencode/VERSION" 2>/dev/null)"
@@ -38,8 +38,16 @@ _cm_ver() {
       ;;
     v2) v="$(cat "$pre/share/opencode-v2/VERSION" 2>/dev/null)" ;;
     pi)
-      v="$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' \
-        "$HOME"/.npm/_npx/*/node_modules/free-pi-cli/package.json 2>/dev/null | head -n 1)"
+      # The version must come from the package the resolved binary actually
+      # belongs to. free-pi can live in the npx cache OR be installed globally
+      # (npm -g); globbing every npx manifest reports whichever cache entry
+      # sorts first, so a stale cache entry shows an old version.
+      b="$(_cm_pi_bin 2>/dev/null)"
+      if [ -n "$b" ]; then
+        d="$(dirname "$(readlink -f "$b" 2>/dev/null || printf '%s' "$b")")/.."
+        v="$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' \
+          "$d/package.json" 2>/dev/null | head -n 1)"
+      fi
       ;;
   esac
   printf '%s' "${v:-?}"

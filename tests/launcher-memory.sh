@@ -179,15 +179,25 @@ else
   bad "fresh: the opencode wrapper never repairs the terminal"
 fi
 
-# The pi menu row shows the installed free-pi version. free-pi writes no
-# VERSION file, so the number must come from the npx package manifest.
-mkdir -p "$SB/home/.npm/_npx/deadbeef/node_modules/free-pi-cli"
+# The pi menu row shows the installed free-pi version. The number must come
+# from the package the RESOLVED binary belongs to — not from globbing every
+# npx manifest, which reports whichever cache entry sorts first (a stale
+# entry shows an old version after free-pi was updated elsewhere).
+mkdir -p "$SB/home/.npm/_npx/deadbeef/node_modules/free-pi-cli/dist" \
+         "$SB/home/.npm/_npx/deadbeef/node_modules/.bin"
 printf '{\n  "name": "free-pi-cli",\n  "version": "9.9.9"\n}\n' \
   >"$SB/home/.npm/_npx/deadbeef/node_modules/free-pi-cli/package.json"
-pi_ver="$(HOME="$SB/home" bash -c 'eval "$(sed -n "/^_cm_ver()/,/^}/p" "$1")"; _cm_ver pi' \
+printf '#!/bin/sh\n' \
+  >"$SB/home/.npm/_npx/deadbeef/node_modules/free-pi-cli/dist/index.js"
+chmod +x "$SB/home/.npm/_npx/deadbeef/node_modules/free-pi-cli/dist/index.js"
+ln -sf ../free-pi-cli/dist/index.js \
+  "$SB/home/.npm/_npx/deadbeef/node_modules/.bin/free-pi-cli"
+pi_ver="$(HOME="$SB/home" \
+  PATH="$SB/home/.npm/_npx/deadbeef/node_modules/.bin:$PATH" \
+  bash -c 'eval "$(sed -n "/^_cm_pi_bin()/,/^}/p; /^_cm_ver()/,/^}/p" "$1")"; _cm_ver pi' \
   _ "$SB/home/.config/codemux/menu.sh" 2>/dev/null)"
 if [ "$pi_ver" = "9.9.9" ]; then
-  ok "fresh: _cm_ver pi reads the npx manifest (9.9.9)"
+  ok "fresh: _cm_ver pi reads the resolved binary's manifest (9.9.9)"
 else
   bad "fresh: _cm_ver pi = '$pi_ver' (expected 9.9.9)"
 fi
@@ -1115,8 +1125,25 @@ pi_out="$(printf '%b' '3\ny\n' | timeout 25 env -u TMUX -u TMUX_PANE \
   HOME="$SB5M/home" PREFIX="$SB5M/prefix" PATH="$SB5M/prefix/bin:$PATH" \
   CODEMUX_LOG_DIR="$SB5M/logs" OPENCODE_NO_AUTO=1 TMPDIR="$BASE" bash -c '
   C1=""; C2=""; ACC=""; DIM=""; BOLD=""; R=""
+  bin="$2"
+  # The host may really have free-pi installed (dev machine): hide it, so the
+  # do-nothing-install path is exercised here the same way it is on CI.
+  command() {
+    if [ "$1" = "-v" ]; then
+      case "$2" in opencode | opencode-v2 | pi | free-pi-cli) return 1 ;; esac
+    fi
+    builtin command "$@"
+  }
+  type() {
+    if [ "${1:-}" = "-P" ]; then
+      case "${2:-}" in
+        opencode | opencode-v2 | pi | free-pi-cli) [ -x "$bin/$2" ] || return 1 ;;
+      esac
+    fi
+    builtin type "$@"
+  }
   . "$1"
-  _cm_menu_loop' _ "$SB5M/home/.config/codemux/menu.sh" 2>/dev/null)"
+  _cm_menu_loop' _ "$SB5M/home/.config/codemux/menu.sh" "$SB5M/prefix/bin" 2>/dev/null)"
 case "$pi_out" in
   *"Free-pi (Pi) needs a first start — npx -y free-pi-cli@latest"*)
     ok "menu: a do-nothing install of pi is not reported as installed" ;;
