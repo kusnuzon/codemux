@@ -4,7 +4,7 @@
 # (~/.config/codemux/menu.sh). Bump when either file changes in a way users
 # should receive on `install`.
 CODEMUX_LAUNCHER_BLOCK_VERSION="37"
-CODEMUX_MENU_SCRIPT_VERSION="16"
+CODEMUX_MENU_SCRIPT_VERSION="17"
 
 codemux_menu_script() { printf '%s' "$HOME/.config/codemux/menu.sh"; }
 

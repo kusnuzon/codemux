@@ -11,7 +11,7 @@
 # Rows are answered by typing a number, never by a single key: a one-key reader
 # needs raw mode and spins on EOF when the terminal comes back raw.
 
-CM_MENU_VERSION="16"
+CM_MENU_VERSION="17"
 
 # Colours are empty when the output is not a terminal or NO_COLOR is set.
 _cm_colors() {
@@ -97,6 +97,10 @@ _cm_items() {
     _CM_DESCS+=("not installed")
   fi
   _CM_KEYS+=("pi"); _CM_NAMES+=("Free-pi (Pi)")
+  # Continue row only makes sense with an existing session behind it.
+  if _cm_have pi; then
+    _CM_KEYS+=("pic"); _CM_NAMES+=("Free-pi · continue"); _CM_DESCS+=("resume last session")
+  fi
   _CM_KEYS+=("shell"); _CM_NAMES+=("Shell only"); _CM_DESCS+=("no agent")
   _CM_KEYS+=("quit"); _CM_NAMES+=("Quit"); _CM_DESCS+=("close every tab")
   _CM_COUNT="${#_CM_KEYS[@]}"
@@ -474,38 +478,42 @@ _cm_install_prompt() { # <key> <name>
 
 # Run one component. A missing agent is offered for install, never started.
 _cm_launch() {
-  local key="$1" cmd="" name="" rc=0
+  local key="$1" cmd="" name="" args="" rc=0 probe="$key"
   case "$key" in
     v1) cmd="opencode"; name="OpenCode V1" ;;
     v2) cmd="opencode-v2"; name="OpenCode V2" ;;
     pi) cmd="$(_cm_pi_bin || true)"; name="Free-pi (Pi)" ;;
+    pic)
+      cmd="$(_cm_pi_bin || true)"; name="Free-pi (Pi) · continue"
+      args="--continue"; probe="pi" # same agent, one extra flag
+      ;;
     *) return 1 ;;
   esac
   _CM_ROW="$key"; _CM_NAME="$name"
   _cm_log_start "$key" "$name" "$cmd"
-  if ! _cm_have "$key"; then
+  if ! _cm_have "$probe"; then
     # The install prompt keeps the record open: accepting it lets the prompt
     # close the record with the real outcome, declining falls through to the
     # MISSING verdict below.
-    if _cm_install_prompt "$key" "$name"; then
+    if _cm_install_prompt "$probe" "$name"; then
       return 0
     fi
     _cm_log_finish 127 missing
-    _CM_NOTICE="$name is not installed — codemux install --only $key"
+    _CM_NOTICE="$name is not installed — codemux install --only $probe"
     return 1
   fi
   _CM_NOTICE=""
-  _cm_tab_title "$key"
+  case "$key" in pic) _cm_tab_title "pi" ;; *) _cm_tab_title "$key" ;; esac
   # pi: show the agent console before the agent starts, so the work pane is
   # visible from the first second (work.sh otherwise creates it lazily on the
   # first job). It closes itself again once the agent exits.
-  if [ "$key" = pi ] && [ -x "$HOME/bin/work.sh" ]; then
+  if { [ "$key" = pi ] || [ "$key" = pic ]; } && [ -x "$HOME/bin/work.sh" ]; then
     bash "$HOME/bin/work.sh" --console >/dev/null 2>&1
   fi
   # pi-bot bridge: keep the Telegram bridge alive whenever pi runs. The
   # auto-restart loop lives in ~/pibot/run-loop.sh so a later pgrep -f
   # bridge.py never matches this window's own shell cmdline.
-  if [ "$key" = pi ] && [ -x "$HOME/pibot/run-loop.sh" ] && [ -n "${TMUX:-}" ]; then
+  if { [ "$key" = pi ] || [ "$key" = pic ]; } && [ -x "$HOME/pibot/run-loop.sh" ] && [ -n "${TMUX:-}" ]; then
     _cm_sess=$(tmux display-message -p '#S' 2>/dev/null || true)
     if [ -n "$_cm_sess" ] && ! tmux list-windows -t "$_cm_sess" -F '#W' 2>/dev/null | grep -qx pibot; then
       tmux new-window -d -t "$_cm_sess" -n pibot "bash $HOME/pibot/run-loop.sh" >/dev/null 2>&1 || true
@@ -513,7 +521,7 @@ _cm_launch() {
   fi
   printf '  %s→ %s%s\n\n' "$DIM" "$name" "$R"
   _cm_capture_start
-  "$cmd"
+  if [ -n "$args" ]; then "$cmd" "$args"; else "$cmd"; fi
   rc=$?
   _cm_capture_stop
   # Close the log before the pane is wiped: the tail is the only trace left.
@@ -601,7 +609,7 @@ _cm_menu_loop() {
     fi
     key="${_CM_KEYS[$((choice - 1))]}"
     case "$key" in
-      v1 | v2 | pi) _cm_launch "$key" ;;
+      v1 | v2 | pi | pic) _cm_launch "$key" ;;
       shell)
         _cm_tab_title "shell"
         _cm_tty_fix

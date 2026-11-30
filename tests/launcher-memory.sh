@@ -473,29 +473,49 @@ else
 fi
 
 # rows: always the same five, a missing agent marked
-menu_keys() { # <sandbox> → keys of the menu rows
-  local sb="$1"
+menu_keys() { # <sandbox> [extra-path] → keys of the menu rows
+  local sb="$1" extra="${2:-}"
   env HOME="$sb/home" PREFIX="$sb/prefix" OPENCODE_NO_AUTO=1 TMPDIR="$BASE" bash -c '
-      PATH="$2"
+      PATH="$2${3:+:$3}"
       . "$1"
       _cm_items
       printf "%s" "${_CM_KEYS[*]}"
-    ' _ "$MENU" "$sb/prefix/bin" 2>/dev/null
+    ' _ "$MENU" "$sb/prefix/bin" "$extra" 2>/dev/null
 }
-menu_descs() { # <sandbox> → descriptions of the menu rows
-  local sb="$1"
+menu_descs() { # <sandbox> [extra-path] → descriptions of the menu rows
+  local sb="$1" extra="${2:-}"
   env HOME="$sb/home" PREFIX="$sb/prefix" OPENCODE_NO_AUTO=1 TMPDIR="$BASE" bash -c '
-      PATH="$2"
+      PATH="$2${3:+:$3}"
       . "$1"
       _cm_items
       printf "%s" "${_CM_DESCS[*]}"
-    ' _ "$MENU" "$sb/prefix/bin" 2>/dev/null
+    ' _ "$MENU" "$sb/prefix/bin" "$extra" 2>/dev/null
 }
 if [ "$(menu_keys "$SB5")" = "v1 v2 pi shell quit" ]; then
-  ok "menu: five rows (v1 v2 pi shell quit)"
+  ok "menu: five rows without pi installed (v1 v2 pi shell quit)"
 else
   bad "menu: rows are '$(menu_keys "$SB5")'"
 fi
+# With free-pi reachable the continue row joins the list (six rows).
+SB5P="$(new_sandbox menu-items-pi)"
+mkdir -p "$SB5P/home/.npm/_npx/deadbeef/node_modules/free-pi-cli/dist" \
+  "$SB5P/home/.npm/_npx/deadbeef/node_modules/.bin"
+printf '{\n  "name": "free-pi-cli",\n  "version": "9.9.9"\n}\n' \
+  >"$SB5P/home/.npm/_npx/deadbeef/node_modules/free-pi-cli/package.json"
+printf '#!/bin/sh\necho free-pi-cli 9.9.9\n' \
+  >"$SB5P/home/.npm/_npx/deadbeef/node_modules/free-pi-cli/dist/index.js"
+chmod +x "$SB5P/home/.npm/_npx/deadbeef/node_modules/free-pi-cli/dist/index.js"
+ln -sf ../free-pi-cli/dist/index.js \
+  "$SB5P/home/.npm/_npx/deadbeef/node_modules/.bin/free-pi-cli"
+if [ "$(menu_keys "$SB5P" "$PATH")" = "v1 v2 pi pic shell quit" ]; then
+  ok "menu: six rows with pi installed (v1 v2 pi pic shell quit)"
+else
+  bad "menu: rows with pi are '$(menu_keys "$SB5P")'"
+fi
+case "$(menu_descs "$SB5P" "$PATH")" in
+  *"resume last session"*) ok "menu: the continue row is described" ;;
+  *) bad "menu: continue row desc missing → $(menu_descs "$SB5P")" ;;
+esac
 case "$(menu_descs "$SB5")" in
   *"not installed"*) ok "menu: a missing agent is marked not installed" ;;
   *) bad "menu: a missing agent is not marked" ;;
@@ -935,12 +955,12 @@ fi
 hint_row="$(env HOME="$SB5G/home" PREFIX="$SB5G/prefix" TMPDIR="$BASE" bash -c '
     C1=""; C2=""; ACC=""; DIM=""; BOLD=""; R=""
     . "$1"
-    _CM_NOTICE="type a number from 1 to 5, or q"
+    _CM_NOTICE="type a number from 1 to 6, or q"
     _cm_items
     _cm_list
   ' _ "$MENU" 2>/dev/null)"
 case "$hint_row" in
-  *"type a number from 1 to 5, or q"*)
+  *"type a number from 1 to 6, or q"*)
     ok "menu: the hint is printed under the rows and survives the redraw" ;;
   *) bad "menu: no hint under the rows → $(printf '%s' "$hint_row" | tr '\n' '|' | tail -c 90)" ;;
 esac
