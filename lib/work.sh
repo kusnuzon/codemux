@@ -144,7 +144,7 @@ cat > "$PROG" <<'PYEOF'
 #!/usr/bin/env python3
 # work.sh progress meter: streams the job's output through untouched, parses
 # progress from it, and paints a status line on the pane border (@workmeter).
-import os, re, subprocess, sys, time
+import os, re, subprocess, sys, threading, time
 
 pane = os.environ.get("WORK_PANE", "")
 start = float(os.environ.get("WORK_START") or time.time())
@@ -156,6 +156,8 @@ best = 0.0
 phase = ""
 total = 0
 last_draw = 0.0
+spin_i = 0
+SPIN = "|/-\\\\"
 
 
 def tmux_set(text):
@@ -195,7 +197,7 @@ def hum(n):
 
 
 def draw():
-    global last_draw
+    global last_draw, spin_i
     now = time.time()
     if now - last_draw < 0.25:
         return
@@ -206,7 +208,11 @@ def draw():
         parts.append("%3d%%" % int(best))
         parts.append("sisa ~" + fmt(el * (100 - best) / best))
     else:
-        parts.append("?%")
+        # no parseable progress: an honest ?% plus a live spinner so the
+        # meter visibly breathes while a silent job (a big cp, a compile
+        # with no counters) is still working
+        parts.append("%s ?%%" % SPIN[spin_i % len(SPIN)])
+        spin_i += 1
     if total:
         parts.append(hum(total))
     if phase:
@@ -238,10 +244,13 @@ def scan(raw):
 
 
 def main():
+    global total
     out = sys.stdout.buffer
     tail = b""
     while True:
-        chunk = sys.stdin.buffer.read(4096)
+        # read1: return whatever is available NOW — BufferedReader.read(n)
+        # would block until n bytes, freezing the meter on slow producers
+        chunk = sys.stdin.buffer.read1(4096)
         if not chunk:
             break
         total += len(chunk)
@@ -256,10 +265,23 @@ def main():
     draw()
 
 
+def ticker():
+    # silent jobs produce no input, so nothing would redraw — tick the
+    # meter once a second anyway so elapsed keeps moving (Master: realtime)
+    while True:
+        time.sleep(1)
+        try:
+            draw()
+        except Exception:
+            pass
+
+
+threading.Thread(target=ticker, daemon=True).start()
 try:
     main()
 except Exception:
     pass  # never eat the job's output over a meter failure
+PYEOF
 
 run_job() {
   # the job file sets: desc cmd log ts ch
@@ -291,8 +313,10 @@ run_job() {
   # the meter streams every byte through unchanged; it only ADDS the status
   # line on the pane border. rc stays PIPESTATUS[0] = the command itself.
   if command -v python3 >/dev/null 2>&1 && [ -n "$self" ]; then
-    WORK_NESTED=1 WORK_PANE="$self" WORK_START="$(date +%s.%N)" \
-      bash -c "$run_cmd" 2>&1 | python3 "$PROG" | tee -a "$log"
+    # an env prefix on a pipeline element applies ONLY to that element —
+    # the meter after the pipe would run without WORK_PANE and stay silent.
+    export WORK_NESTED=1 WORK_PANE="$self" WORK_START="$(date +%s.%N)"
+    bash -c "$run_cmd" 2>&1 | python3 "$PROG" | tee -a "$log"
   else
     WORK_NESTED=1 bash -c "$run_cmd" 2>&1 | tee -a "$log"
   fi
@@ -337,8 +361,10 @@ self="${TMUX_PANE:?}" # set at runner top; never resolve self from the server
 sess_name="$(tmux display-message -p -t "$self" '#{session_name}' 2>/dev/null)"
 agent_alive() {
   [ -n "$sess_name" ] || return 1
+  # the agent may run as node (Termux pi) or free-pi/free-pi-cli (the mini
+  # PC twin is exec'd directly, so pane_current_command is free-pi)
   tmux list-panes -a -F '#{session_name} #{pane_current_command}' 2>/dev/null |
-    grep -q "^$sess_name node\$"
+    grep -Eq "^$sess_name (node|free-pi|free-pi-cli)\$"
 }
 (
   sleep "${KERJA_CONSOLE_GRACE:-10}"
