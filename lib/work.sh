@@ -126,6 +126,141 @@ cat > "$RUNNER.new.$$" <<'BODY'
 set -u
 plain_log() { printf '%s\n' "$1" >> "$log"; }
 state="${AGENT_CONSOLE_STATE:-}"
+# the pane this runner lives in — the meter paints its status line here.
+# TMUX_PANE is set by tmux inside every pane; the bare display-message
+# fallback must only ever run BEFORE a target exists, never to identify
+# another pane (that bug killed Master's pane once).
+self="${TMUX_PANE:-$(tmux display-message -p '#{pane_id}' 2>/dev/null)}"
+# --- the progress meter filter ----------------------------------------------
+# Parses progress out of the job's own output (%, a/b ratios, bytes) and
+# paints a realtime status line — elapsed · percent · estimated remaining ·
+# activity — onto THIS pane's bottom border via the @workmeter option.
+# Master: downloads, search, copy, compile, anything long must show live
+# progress; commands that report none get elapsed + bytes + the last line.
+_pdir="$(dirname "${AGENT_CONSOLE_FIFO:-x}")"
+[ "$_pdir" = "." ] && _pdir="${TMPDIR:-${PREFIX:-/tmp}}"
+PROG="$_pdir/agent-progress.py"
+cat > "$PROG" <<'PYEOF'
+#!/usr/bin/env python3
+# work.sh progress meter: streams the job's output through untouched, parses
+# progress from it, and paints a status line on the pane border (@workmeter).
+import os, re, subprocess, sys, time
+
+pane = os.environ.get("WORK_PANE", "")
+start = float(os.environ.get("WORK_START") or time.time())
+PCT = re.compile(r"\b(\d{1,3}(?:\.\d+)?)%")
+RATIO = re.compile(r"\b(\d{1,5})/(\d{1,5})\b")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+best = 0.0
+phase = ""
+total = 0
+last_draw = 0.0
+
+
+def tmux_set(text):
+    if not pane:
+        return
+    try:
+        subprocess.run(["tmux", "set-option", "-p", "-t", pane, "@workmeter", text],
+                       check=False, timeout=3,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # mirror to the session status bar: the Android soft keyboard covers
+        # the bottom of the screen (and with it the pane border line), the
+        # top status bar always stays visible (Master).
+        s = subprocess.run(["tmux", "display-message", "-p", "-t", pane,
+                            "#{session_name}"], check=False, timeout=3,
+                           capture_output=True, text=True)
+        sess = (s.stdout or "").strip()
+        if sess:
+            subprocess.run(["tmux", "set-option", "-t", sess, "@workmeter", text],
+                           check=False, timeout=3,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def fmt(t):
+    t = int(t)
+    if t >= 3600:
+        return "%02d:%02d:%02d" % (t // 3600, t % 3600 // 60, t % 60)
+    return "%02d:%02d" % (t // 60, t % 60)
+
+
+def hum(n):
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024 or u == "GB":
+            return ("%d B" % int(n)) if u == "B" else ("%.1f %s" % (n, u))
+        n /= 1024.0
+
+
+def draw():
+    global last_draw
+    now = time.time()
+    if now - last_draw < 0.25:
+        return
+    last_draw = now
+    el = now - start
+    parts = ["t " + fmt(el)]
+    if best >= 3:
+        parts.append("%3d%%" % int(best))
+        parts.append("sisa ~" + fmt(el * (100 - best) / best))
+    else:
+        parts.append("?%")
+    if total:
+        parts.append(hum(total))
+    if phase:
+        parts.append(phase[:44])
+    tmux_set(" | ".join(parts))
+
+
+def scan(raw):
+    global best, phase, total
+    clean = ANSI.sub("", raw.decode("utf-8", "replace")).strip()
+    if not clean:
+        return
+    phase = clean
+    val = None
+    for m in PCT.finditer(clean):
+        v = float(m.group(1))
+        if 0 <= v <= 100:
+            val = v  # the LAST percent token wins (progress lines redraw)
+    if val is None:
+        r = RATIO.search(clean)
+        if r:
+            a, b = int(r.group(1)), int(r.group(2))
+            # 12/08 is a date, 1/3 may be prose — require a plausible count
+            if 0 < a <= b and b >= 4:
+                val = a * 100.0 / b
+    if val is not None:
+        if val > best or val < best - 15:
+            best = val  # forward, or a new file's counter restarting
+
+
+def main():
+    out = sys.stdout.buffer
+    tail = b""
+    while True:
+        chunk = sys.stdin.buffer.read(4096)
+        if not chunk:
+            break
+        total += len(chunk)
+        out.write(chunk)
+        out.flush()
+        for part in re.split(rb"[\r\n]+", tail + chunk)[:-1]:
+            scan(part)
+        tail = re.split(rb"[\r\n]+", tail + chunk)[-1]
+        draw()
+    if tail:
+        scan(tail)
+    draw()
+
+
+try:
+    main()
+except Exception:
+    pass  # never eat the job's output over a meter failure
+
 run_job() {
   # the job file sets: desc cmd log ts ch
   . "$1" || return 0
@@ -141,7 +276,26 @@ run_job() {
   else
     printf '\033[2m%s\033[0m\n' "$cmdline"
   fi
-  WORK_NESTED=1 bash -c "$cmd" 2>&1 | tee -a "$log"
+  # auto-inject progress flags for tools whose good meter is off by default
+  # (inserted right after the first word so trailing redirects stay last)
+  run_cmd="$cmd"
+  first="${cmd%% *}"
+  case "$first" in
+    rsync) run_cmd="rsync --info=progress2 ${cmd#rsync}" ;;
+    yt-dlp) run_cmd="yt-dlp --newline ${cmd#yt-dlp}" ;;
+    pip|pip3)
+      case "$cmd" in
+        *install*) run_cmd="$first --progress-bar on ${cmd#"$first"}" ;;
+      esac ;;
+  esac
+  # the meter streams every byte through unchanged; it only ADDS the status
+  # line on the pane border. rc stays PIPESTATUS[0] = the command itself.
+  if command -v python3 >/dev/null 2>&1 && [ -n "$self" ]; then
+    WORK_NESTED=1 WORK_PANE="$self" WORK_START="$(date +%s.%N)" \
+      bash -c "$run_cmd" 2>&1 | python3 "$PROG" | tee -a "$log"
+  else
+    WORK_NESTED=1 bash -c "$run_cmd" 2>&1 | tee -a "$log"
+  fi
   rc=${PIPESTATUS[0]}
   dur=$((SECONDS - start))
   plain_log "[$(date '+%H:%M:%S')] done rc=$rc (${dur}s)"
@@ -150,6 +304,11 @@ run_job() {
   else
     printf '\033[38;2;224;128;128m✖ done rc=%s · %ss\033[0m\n' "$rc" "$dur"
   fi
+  tmux set-option -p -t "$self" @workmeter "idle · last: $desc rc=$rc ${dur}s" 2>/dev/null || true
+  # the status bar goes quiet again once the job ends (the border keeps the
+  # idle summary); empty user option renders nothing
+  _cs="$(tmux display-message -p -t "$self" '#{session_name}' 2>/dev/null)"
+  [ -n "$_cs" ] && tmux set-option -t "$_cs" @workmeter '' 2>/dev/null || true
   rm -f "$1"
   [ -n "$state" ] && printf idle > "$state"
   tmux wait-for -S "$ch" 2>/dev/null
@@ -161,12 +320,17 @@ if [ "${1:-}" = "--once" ]; then
   exit 0
 fi
 fifo="${AGENT_CONSOLE_FIFO:?}"
+# the meter lives on THIS pane's bottom border (a pane option — Master's own
+# pane is never touched); it stays on so the layout never shifts mid-stream.
+tmux set-option -p -t "$self" pane-border-status bottom 2>/dev/null || true
+tmux set-option -p -t "$self" pane-border-format '#{@workmeter}' 2>/dev/null || true
+tmux set-option -p -t "$self" @workmeter 'idle' 2>/dev/null || true
 # Auto-close watcher: the console follows the agent, and pi runs as `node`.
 # When no pane in this session runs node anymore — Master quit free-pi — the
 # console closes itself instead of lingering under the menu. The first check
 # waits longer than the others so a slow agent start is not mistaken for an
 # exit, and the busy flag keeps a running job from being killed mid-run.
-self="${TMUX_PANE:-$(tmux display-message -p '#{pane_id}' 2>/dev/null)}"
+self="${TMUX_PANE:?}" # set at runner top; never resolve self from the server
 # -t "$self" is REQUIRED: a bare display-message in a detached pane resolves
 # against the server's CURRENT session/pane (Master's!), which made this
 # watcher kill the wrong pane.
@@ -254,10 +418,15 @@ console_alive() {
   if [ -f "$PANE_FILE" ]; then
     cpid="$(cat "$PANE_FILE" 2>/dev/null)"
     if [ -n "$cpid" ]; then
-      info="$(tmux display-message -p -t "$cpid" '#{pane_dead} #{session_name} #{window_id}' 2>/dev/null)" || info=""
+      info="$(tmux display-message -p -t "$cpid" \
+        '#{pane_dead} #{session_name} #{window_id} #{pane_start_command}' 2>/dev/null)" || info=""
       if [ -n "$info" ]; then
         set -- $info
-        if [ "${1:-1}" = "0" ] && [ "${2:-}" = "$sess" ]; then
+        # the pane must BE a console runner — a stale @agent-console marker
+        # on Master's own pane once made work.sh adopt it and dispatch jobs
+        # into a fifo nobody reads (the job hung until timeout).
+        if [ "${1:-1}" = "0" ] && [ "${2:-}" = "$sess" ] \
+          && [ "${4:-}" != "" ] && [ "${4#*agent-console.runner.sh}" != "${4:-}" ]; then
           cwin="${3:-}"
           return 0
         fi
@@ -267,8 +436,8 @@ console_alive() {
   # The pane file is missing or stale, but the console may still be alive —
   # creating a second one is how duplicate consoles piled up. Adopt the live
   # pane carrying the @agent-console marker instead.
-  line="$(tmux list-panes -t "$sess:" -F '#{pane_dead} #{pane_id} #{window_id} #{@agent-console}' 2>/dev/null \
-    | grep '^0 ' | grep ' 1$' | head -1)"
+  line="$(tmux list-panes -t "$sess:" -F '#{pane_dead} #{pane_id} #{window_id} #{@agent-console} #{pane_start_command}' 2>/dev/null \
+    | grep '^0 ' | grep ' 1 ' | grep 'agent-console.runner.sh' | head -1)"
   [ -n "$line" ] || return 1
   cpid="$(printf '%s' "$line" | cut -d' ' -f2)"
   cwin="$(printf '%s' "$line" | cut -d' ' -f3)"
